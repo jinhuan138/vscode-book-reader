@@ -3,7 +3,7 @@
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
   "publisher": "lindacong",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "icon": "renderer/public/logo.png",
   "license": "MIT",
   "repository": {

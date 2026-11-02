@@ -4,6 +4,7 @@ import { rendition, onReady } from './useRendition'
 import { useLocalStorage } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { isFootnoteImage } from './useFootnote'
 
 const vscode = useVscode()
 
@@ -101,7 +102,7 @@ export default function useImage() {
       if (!doc) return
 
       const imgs = [...doc.querySelectorAll('img'), ...doc.querySelectorAll('image')] as HTMLImageElement[]
-      imageList.value = imgs
+      imageList.value = imgs.filter((image) => !isFootnoteImage(image))
       initImage()
     })
   })
