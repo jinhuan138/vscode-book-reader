@@ -3,33 +3,9 @@ import useVscode from './useVscode'
 import { rendition, onReady } from './useRendition'
 import { useLocalStorage } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
 import { isFootnoteImage } from './useFootnote'
 
 const vscode = useVscode()
-
-const imageUrlToUint8Array = async (url: string) => {
-  try {
-    const response = await fetch(url)
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
-    }
-    const blob = await response.blob()
-    const fileReader = new FileReader()
-    return new Promise<Uint8Array>((resolve, reject) => {
-      fileReader.onloadend = (e) => {
-        resolve(new Uint8Array(e.target!.result as ArrayBuffer))
-      }
-      fileReader.onerror = (err) => {
-        reject(err)
-      }
-      fileReader.readAsArrayBuffer(blob)
-    })
-  } catch (error) {
-    console.error('Error converting image URL to Uint8Array:', error)
-    throw error
-  }
-}
 
 export default function useImage() {
   const { t, locale } = useI18n()
@@ -50,12 +26,12 @@ export default function useImage() {
   const downloadImage = async (index: number) => {
     if (vscode) {
       try {
-        const data = await imageUrlToUint8Array(srcList.value[index])
-        return await vscode.invoke('download', { data: Array.from(data) }, { timeout: 300000 })
+        const response = await fetch(srcList.value[index])
+        if (!response.ok) throw new Error('HTTP error! status: ' + response.status)
+        const data = new Uint8Array(await response.arrayBuffer())
+        vscode.postMessage({ type: 'download', content: data })
       } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') return
         console.error('Image download failed:', error)
-        ElMessage.error(error instanceof Error ? error.message : String(error))
       }
     } else {
       const downloadLink = document.createElement('a')

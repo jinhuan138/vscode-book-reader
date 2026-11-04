@@ -1,482 +1,408 @@
-import { ref, computed, watch, onUnmounted } from 'vue'
-import { useSpeechSynthesis, useLocalStorage } from '@vueuse/core'
+import { ref, watch } from 'vue'
+import { createGlobalState, useEventListener, useLocalStorage } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import { rendition } from './useRendition'
 import { isSidebar } from './useSidebar'
-import useVscode, { saveConfig } from './useVscode'
+import useVscode, { saveConfig, type SpeechAudio } from './useVscode'
 import { edgeVoiceOptions } from './edgeVoices'
-import { parseSSML, type Segment } from './splitSentence'
+
+type TTSConfig = {
+  speed: number
+  engine: 'system' | 'edge'
+  edgeVoice: string
+  systemVoice: number
+}
+type Segment = { text: string; mark: string | null }
+const MAX_EDGE_CHARS = 600
+
+function cleanText(text: string): string {
+  return text
+    .replace(
+      /(?:\s*(?:\[(?:\d{1,4}|[\u4e00-\u9fff]{1,8}|[ivxlcdmIVXLCDM]{1,10})\]|【(?:\d{1,4}|[\u4e00-\u9fff]{1,8})】|（(?:\d{1,4}|[\u4e00-\u9fff]{1,8})）))+/gu,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function parseSSML(ssml: string) {
+  const document = new DOMParser().parseFromString(ssml, 'application/xml')
+  const root = document.documentElement
+  if (root.localName !== 'speak') throw new Error('Invalid speech markup')
+  const segments: Segment[] = []
+  let mark: string | null = null
+  let text = ''
+  const appendSentence = () => {
+    const sentence = cleanText(text)
+    text = ''
+    if (!sentence) return
+    if (sentence.length <= MAX_EDGE_CHARS) {
+      segments.push({ text: sentence, mark })
+      return
+    }
+    // 单个句子超出请求上限时才硬拆，避免截断 Unicode 字符。
+    const characters = Array.from(sentence)
+    for (let start = 0; start < characters.length; start += MAX_EDGE_CHARS) {
+      const part = characters.slice(start, start + MAX_EDGE_CHARS).join('').trim()
+      if (part) segments.push({ text: part, mark })
+    }
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION)
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      text += node.nodeValue ?? ''
+      continue
+    }
+    const element = node as Element
+    if (element.localName === 'mark') {
+      appendSentence()
+      mark = element.getAttribute('name')
+    } else if (element.localName === 'break') {
+      text += ' '
+    }
+  }
+  appendSentence()
+  return { lang: root.getAttribute('xml:lang') || 'zh-CN', segments }
+}
+
+function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duration: number): number[] {
+  const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '')
+  const wordTimes = new Map<number, number>()
+  let spoken = ''
+  for (const word of words) {
+    const text = normalize(word.text)
+    if (!text) continue
+    wordTimes.set(spoken.length, word.start / 1000)
+    spoken += text
+  }
+  const sentences = batch.map(({ text }) => normalize(text))
+  const anchors = [{ index: 0, time: 0 }]
+  let offset = 0
+  for (const [index, sentence] of sentences.entries()) {
+    if (!sentence) continue
+    const start = spoken.indexOf(sentence, offset)
+    if (start === -1) continue
+    offset = start + sentence.length
+    const time = wordTimes.get(start)
+    if (index > 0 && time !== undefined && time > anchors[anchors.length - 1].time && time < duration) {
+      anchors.push({ index, time })
+    }
+  }
+  anchors.push({ index: batch.length, time: duration })
+
+  const times: number[] = []
+  const weights = sentences.map(sentence => Math.max(1, sentence.length))
+  for (let i = 1; i < anchors.length; i++) {
+    const start = anchors[i - 1]
+    const end = anchors[i]
+    // 缺失的句子按长度分配相邻时间戳之间的播放时间。
+    const totalWeight = weights.slice(start.index, end.index).reduce((sum, weight) => sum + weight, 0)
+    let elapsedWeight = 0
+    for (let index = start.index; index < end.index; index++) {
+      times.push(start.time + (end.time - start.time) * elapsedWeight / totalWeight)
+      elapsedWeight += weights[index]
+    }
+  }
+  return times
+}
 
 const engineList = [
   { label: 'Edge TTS', value: 'edge' },
   { label: 'System', value: 'system' },
 ]
 
-export default function useTTS() {
+// 同一阅读页面共用播放器，避免面板和消息监听各自创建一套朗读状态。
+export default createGlobalState(() => {
   const vscode = useVscode()
   const isReading = ref(false)
-  const ttsConfig = useLocalStorage('ttsConfig', {
+  const ttsConfig = useLocalStorage<TTSConfig>('ttsConfig', {
     speed: 1,
     engine: 'system',
     edgeVoice: 'zh-CN-XiaoxiaoNeural',
     systemVoice: 0,
   })
-
-  // 系统 TTS（@vueuse/core）
-  const currentVoiceText = ref('')
-  const currentLang = ref('zh-CN')
   const systemVoiceList = ref<SpeechSynthesisVoice[]>([])
   const loadVoices = () => {
-    const v = window.speechSynthesis?.getVoices()
-    if (v?.length) systemVoiceList.value = v
+    systemVoiceList.value = window.speechSynthesis?.getVoices() ?? []
   }
   loadVoices()
-  window.speechSynthesis?.addEventListener('voiceschanged', loadVoices)
-  const {
-    isSupported: sysSupported,
-    speak: speakSys,
-    stop: stopSys,
-    status: sysStatus,
-  } = useSpeechSynthesis(currentVoiceText, {
-    voice: computed(() => systemVoiceList.value[ttsConfig.value.systemVoice] ?? undefined),
-    rate: computed(() => ttsConfig.value.speed),
-    lang: currentLang,
-  })
+  useEventListener(window.speechSynthesis, 'voiceschanged', loadVoices)
 
-  // 段落状态
-  let segs: Segment[] = []
-  let segIdx = 0
-  let blockLang = ''
+  let audioContext: AudioContext | undefined
+  let session: AbortController | undefined
+  let segments: Segment[] = []
+  let segmentIndex = 0
+  let blockLang = 'zh-CN'
+  let pendingChapterDoc: Document | null = null
+  let highlightRanges: Range[] | null = null
 
-  let collectingHighlightRanges: Range[] | null = null
-
-  const highlightTTSRange = (range: Range) => {
-    const doc = rendition.value?.renderer.getContents?.()[0]?.doc
-    if (range.startContainer.ownerDocument !== doc) return
-    if (collectingHighlightRanges) {
-      collectingHighlightRanges.push(range.cloneRange())
-      return
-    }
-    rendition.value?.renderer.scrollToAnchor(range, true)
+  const highlight = (range: Range) => {
+    const current = rendition.value
+    if (range.startContainer.ownerDocument !== current?.renderer.getContents?.()[0]?.doc) return
+    if (highlightRanges) highlightRanges.push(range.cloneRange())
+    else current.renderer.scrollToAnchor(range, true)
   }
 
   const setMarks = (marks: string[]) => {
-    if (!rendition.value?.tts) return
+    const current = rendition.value
+    if (!current?.tts) return
     const ranges: Range[] = []
-    collectingHighlightRanges = ranges
+    highlightRanges = ranges
     try {
-      for (const mark of marks) rendition.value.tts.setMark?.(mark)
+      for (const mark of marks) current.tts.setMark?.(mark)
     } catch {
-      /* ignore */
+      // 无效标记不影响继续朗读。
     } finally {
-      collectingHighlightRanges = null
+      highlightRanges = null
     }
-
-    if (ranges.length) {
-      const range = ranges[0].cloneRange()
-      const last = ranges[ranges.length - 1]
-      try {
-        range.setEnd(last.endContainer, last.endOffset)
-      } catch {
-        /* 异常时至少保留首段高亮 */
-      }
-      rendition.value.renderer.scrollToAnchor(range, true)
-    }
-  }
-
-  // Edge TTS 请求管理
-  const BUFFER_SIZE = 4
-  const RETRY_DELAYS = [1000, 2000]
-  type AudioResult = { url: string; error?: never } | { url?: never; error: unknown }
-  let audioQueue: Promise<AudioResult>[] = []
-  let nextAudioIndex = 0
-  let requestController = new AbortController()
-  const TTS_ERROR_NOTICE_INTERVAL = 60 * 1000
-  let lastTTSErrorNoticeAt = 0
-
-  const showTTSError = (error?: string) => {
-    const now = Date.now()
-    if (now - lastTTSErrorNoticeAt < TTS_ERROR_NOTICE_INTERVAL) return
-    lastTTSErrorNoticeAt = now
-
-    const isProxyError = /proxy|proxies|pacproxy|127\.0\.0\.1:7897|socket connection/i.test(error ?? '')
-    ElMessage.warning(
-      isProxyError
-        ? '\u8bed\u97f3\u751f\u6210\u5931\u8d25\uff1a\u65e0\u6cd5\u8fde\u63a5\u4ee3\u7406 127.0.0.1:7897\uff0c\u8bf7\u5f00\u542f VPN/\u4ee3\u7406\u6216\u5173\u95ed VS Code \u4ee3\u7406\u8bbe\u7f6e\u540e\u91cd\u8bd5\u3002'
-        : '\u8bed\u97f3\u751f\u6210\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u6216\u7a0d\u540e\u91cd\u8bd5\u3002',
-    )
-  }
-
-  // 真正播放 Edge 音频时才创建，后续复用。
-  let ctx: AudioContext | null = null
-  let schedEnd = 0
-  let playbackRun = 0
-  let playbackState: 'idle' | 'starting' | 'playing' | 'stopping' = 'idle'
-  const activeSources = new Set<AudioBufferSourceNode>()
-  let pendingChapterDoc: Document | null = null
-  let chapterFrame: number | undefined
-
-  const isCurrentRun = (run: number) =>
-    isReading.value && playbackRun === run && playbackState !== 'stopping'
-
-  const stopEdgePlayback = () => {
-    schedEnd = 0
-    for (const source of activeSources) {
-      source.onended = null
-      try {
-        source.stop()
-        source.disconnect()
-      } catch {
-        /* 已结束的音频节点无需处理 */
-      }
-    }
-    activeSources.clear()
-  }
-
-  const clearEdge = () => {
-    schedEnd = 0
-    requestController.abort()
-    requestController = new AbortController()
-    audioQueue = []
-    nextAudioIndex = 0
-    vscode?.postMessage({ type: 'ttsStop' })
-  }
-
-  const failPlayback = (error: unknown, run: number) => {
-    if (!isCurrentRun(run)) return
-    console.error('[TTS] 朗读失败:', error)
-    showTTSError(error instanceof Error ? error.message : String(error))
-    isReading.value = false
-  }
-
-  const requestAudio = (text: string, signal: AbortSignal): Promise<AudioResult> => {
-    const request = vscode
-      ? vscode.invoke('ttsSpeak', {
-          text,
-          voice: ttsConfig.value.edgeVoice,
-          speed: ttsConfig.value.speed,
-        }, { signal })
-      : Promise.reject(new Error('Edge TTS requires the VS Code extension'))
-
-    // 预取立即接住错误，轮到该句时再处理，避免提前失败丢失或未处理的 rejection。
-    return request.then((url) => ({ url }), (error) => ({ error }))
-  }
-
-  const waitForRetry = (delay: number, signal: AbortSignal): Promise<boolean> => {
-    if (signal.aborted) return Promise.resolve(false)
-    return new Promise((resolve) => {
-      const onAbort = () => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', onAbort)
-        resolve(false)
-      }
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(true)
-      }, delay)
-      signal.addEventListener('abort', onAbort, { once: true })
-    })
-  }
-
-  const playUrl = async (url: string, run: number, signal: AbortSignal) => {
-    if (signal.aborted || !isCurrentRun(run)) return
-    let src: AudioBufferSourceNode | undefined
-    const previousSchedEnd = schedEnd
+    if (!ranges.length) return
+    const range = ranges[0].cloneRange()
+    const last = ranges[ranges.length - 1]
     try {
-      if (!url) throw new Error('Speech generation returned no audio URL')
-      const audio = ctx ??= new window.AudioContext()
-      if (audio.state === 'suspended') await audio.resume()
-      if (signal.aborted || !isCurrentRun(run)) return
-      const resp = await fetch(url, { signal })
-      if (!resp.ok) throw new Error(`Failed to load speech audio: ${resp.status}`)
-      const buf = await audio.decodeAudioData(await resp.arrayBuffer())
-      if (signal.aborted || !isCurrentRun(run)) return
-      const source = audio.createBufferSource()
-      src = source
-      source.buffer = buf
-      source.connect(audio.destination)
-      const t = Math.max(audio.currentTime + 0.02, schedEnd)
-      schedEnd = t + buf.duration
-      source.onended = () => {
-        activeSources.delete(source)
-        source.disconnect()
-        if (!signal.aborted && isCurrentRun(run)) advance(run)
-      }
-      // 音频下载、解码完成并即将播放时才切换高亮，避免网络等待期间提前高亮。
-      setMarks(segs[segIdx]?.marks ?? [])
-      activeSources.add(source)
-      source.start(t)
-    } catch (e) {
-      if (src) {
-        src.onended = null
-        activeSources.delete(src)
-        src.disconnect()
-        schedEnd = previousSchedEnd
-      }
-      throw e
+      range.setEnd(last.endContainer, last.endOffset)
+    } catch { /* 跨文档时保留首段范围。 */ }
+    current.renderer.scrollToAnchor(range, true)
+  }
+
+  const cancel = () => {
+    session?.abort()
+    session = undefined
+  }
+
+  const stop = () => {
+    cancel()
+    pendingChapterDoc = null
+    segments = []
+    segmentIndex = 0
+    for (const { doc } of rendition.value?.renderer?.getContents?.() ?? []) {
+      doc.defaultView?.getSelection()?.removeAllRanges()
     }
   }
 
-  const playNextAudio = async (run: number) => {
-    if (!isCurrentRun(run)) return
-    const signal = requestController.signal
-    // 队列包含当前句和后续最多三句，按原文顺序消费 Promise。
-    while (audioQueue.length < BUFFER_SIZE && nextAudioIndex < segs.length) {
-      audioQueue.push(requestAudio(segs[nextAudioIndex++].text, signal))
+  const isCurrent = (controller: AbortController) =>
+    isReading.value && session === controller && !controller.signal.aborted
+
+  const play = (batch: Segment[], firstIndex: number, speech: SpeechAudio | undefined, signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) return resolve()
+      let settled = false
+      let cleanup = () => {}
+      const finish = (error?: unknown) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        cleanup()
+        if (error !== undefined) reject(error)
+        else resolve()
+      }
+      const onAbort = () => finish()
+      const show = (index: number) => {
+        if (signal.aborted || settled) return
+        if (index >= 0) segmentIndex = firstIndex + index
+        const active = index < 0 ? batch : [batch[index]]
+        try {
+          setMarks(active.flatMap(({ mark }) => mark === null ? [] : [mark]))
+        } catch (error) {
+          finish(error)
+        }
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (speech) {
+        const playAudio = async () => {
+          const context = audioContext
+          if (!context) throw new Error('Speech audio is unavailable')
+          const buffer = await context.decodeAudioData(speech.audio)
+          if (settled || signal.aborted) return
+          if (context.state !== 'running') throw new Error('请点击朗读开关以启用音频播放。')
+
+          const times = getSentenceTimes(batch, speech.words, buffer.duration)
+          const source = context.createBufferSource()
+          source.buffer = buffer
+          source.connect(context.destination)
+          source.onended = () => finish()
+          const startedAt = context.currentTime
+          let started = false
+          let frame = 0
+          cleanup = () => {
+            cancelAnimationFrame(frame)
+            source.onended = null
+            if (started) source.stop()
+            source.disconnect()
+          }
+          source.start(startedAt)
+          started = true
+          let highlighted = -2
+          const updateHighlight = () => {
+            if (settled) return
+            const elapsed = context.currentTime - startedAt
+            const next = times.findIndex(time => time > elapsed)
+            const index = next === -1 ? times.length - 1 : Math.max(0, next - 1)
+            if (index !== highlighted) {
+              highlighted = index
+              show(index)
+            }
+            if (!settled && next !== -1) frame = requestAnimationFrame(updateHighlight)
+          }
+          updateHighlight()
+        }
+        void playAudio().catch(finish)
+      } else {
+        const utterance = new SpeechSynthesisUtterance(batch[0].text)
+        utterance.voice = systemVoiceList.value[ttsConfig.value.systemVoice] ?? null
+        utterance.lang = blockLang
+        utterance.rate = ttsConfig.value.speed
+        cleanup = () => {
+          utterance.onend = utterance.onerror = utterance.onstart = null
+          window.speechSynthesis.cancel()
+        }
+        utterance.onstart = () => show(0)
+        utterance.onend = () => finish()
+        utterance.onerror = (event) => finish(new Error(event.error))
+        window.speechSynthesis.speak(utterance)
+      }
+    })
+
+  const loadBlock = (ssml: string) => {
+    const parsed = parseSSML(ssml)
+    blockLang = parsed.lang
+    segments = parsed.segments
+    segmentIndex = 0
+  }
+
+  const read = async (controller: AbortController) => {
+    const current = rendition.value
+    const prepareBatch = (firstIndex: number) => {
+      let end = firstIndex + 1
+      let text = segments[firstIndex].text
+      while (end < segments.length && text.length + 1 + segments[end].text.length <= MAX_EDGE_CHARS) {
+        text += ' ' + segments[end++].text
+      }
+      return { end, text }
     }
-    const next = audioQueue.shift()
-    if (!next) return
-    const text = segs[segIdx].text
-    let request = next
-    // 生成、加载和解码共享当前句的重试次数，避免多层重试叠加。
-    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
-      const result = await request
-      if (signal.aborted || !isCurrentRun(run)) return
-      try {
-        if ('error' in result) throw result.error
-        await playUrl(result.url, run, signal)
-        return
-      } catch (error) {
-        if (signal.aborted || !isCurrentRun(run)) return
-        if (error instanceof Error && error.name === 'AbortError') return
-        if (attempt === RETRY_DELAYS.length) {
-          failPlayback(error, run)
+    const synthesize = async (text: string) => {
+      if (!vscode) throw new Error('Edge TTS requires the VS Code extension')
+      return vscode.invoke('ttsSpeak', {
+        text,
+        voice: ttsConfig.value.edgeVoice,
+        speed: ttsConfig.value.speed,
+      }, { signal: controller.signal })
+    }
+    let prefetched: { end: number; text: string; speech: Promise<SpeechAudio | undefined> } | undefined
+    try {
+      if (!segments.length) {
+        await current.initTTS('sentence', highlight)
+        if (!isCurrent(controller)) return
+        const range = current.lastLocation?.range
+        const ssml = range ? current.tts.from(range) : current.tts.start()
+        if (!ssml) {
+          isReading.value = false
           return
         }
-        if (!await waitForRetry(RETRY_DELAYS[attempt], signal)) return
-        if (!isCurrentRun(run)) return
-        // 重新生成当前句，避免反复加载同一份损坏的音频。
-        request = requestAudio(text, signal)
+        loadBlock(ssml)
       }
+      while (isCurrent(controller)) {
+        if (segmentIndex >= segments.length) {
+          const ssml = current.tts.next()
+          if (ssml) {
+            loadBlock(ssml)
+            continue
+          }
+          const index = current.renderer.getContents()[0]?.index
+          const hasNextSection = typeof index === 'number' && current.book.sections
+            ?.slice(index + 1).some((section: { linear?: string }) => section.linear !== 'no')
+          if (hasNextSection) await current.renderer.nextSection()
+          // 成功切章时 load 已取消旧会话；新章的 relocate 负责续读。
+          if (isCurrent(controller)) isReading.value = false
+          return
+        }
+        const firstIndex = segmentIndex
+        let end = firstIndex + 1
+        let speech: SpeechAudio | undefined
+        if (ttsConfig.value.engine === 'edge') {
+          const batch = prefetched ?? prepareBatch(firstIndex)
+          end = batch.end
+          speech = await prefetched?.speech
+          if (!isCurrent(controller)) return
+          speech ??= await synthesize(batch.text)
+          if (!isCurrent(controller)) return
+          prefetched = undefined
+          if (end < segments.length) {
+            const next = prepareBatch(end)
+            // 预取失败时继续播放当前批，轮到下一批再请求一次。
+            prefetched = { ...next, speech: synthesize(next.text).catch(() => undefined) }
+          }
+        }
+        await play(segments.slice(firstIndex, end), firstIndex, speech, controller.signal)
+        if (!isCurrent(controller)) return
+        segmentIndex = end
+      }
+    } catch (error) {
+      if (!isCurrent(controller)) return
+      console.error('[TTS] 朗读失败:', error)
+      isReading.value = false
+      ElMessage.warning(`朗读失败：${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
-  const speakEdge = (index: number, run: number) => {
-    nextAudioIndex = index
-    void playNextAudio(run)
-  }
-
-  const advance = (run: number) => {
-    if (!isCurrentRun(run)) return
-    segIdx++
-    if (segIdx < segs.length) {
-      void playNextAudio(run)
-    } else {
-      nextBlock(run)
-    }
-  }
-
-  const advanceSys = (run: number) => {
-    if (!isCurrentRun(run)) return
-    segIdx++
-    if (segIdx < segs.length) {
-      setMarks(segs[segIdx].marks)
-      currentVoiceText.value = segs[segIdx].text
-      speakSys()
-    } else nextBlock(run)
-  }
-
-  const loadBlock = (ssml: string, run: number) => {
-    if (!isCurrentRun(run)) return
-    clearEdge()
-    stopSys()
-    const { lang, segments } = parseSSML(ssml)
-    blockLang = lang
-    segs = segments.filter((s) => s.text)
-    segIdx = 0
-    if (!segs.length) {
-      nextBlock(run)
+  const start = () => {
+    cancel()
+    if (!rendition.value || (ttsConfig.value.engine === 'system' && !window.speechSynthesis)) {
+      isReading.value = false
       return
     }
-    playbackState = 'playing'
-    if (ttsConfig.value.engine === 'edge') speakEdge(0, run)
-    else {
-      setMarks(segs[0].marks)
-      currentLang.value = blockLang || 'zh-CN'
-      currentVoiceText.value = segs[0].text
-      speakSys()
-    }
-  }
-
-  const nextBlock = async (run: number) => {
-    const current = rendition.value
-    if (!current || !isCurrentRun(run)) return
-    try {
-      const n = current.tts?.next?.()
-      if (n) {
-        loadBlock(n, run)
-        return
-      }
-      const index = current.renderer.getContents()[0]?.index
-      const sections = current.book.sections
-      const hasNextSection = typeof index === 'number' && sections
-        .slice(index + 1)
-        .some((section: { linear?: string }) => section.linear !== 'no')
-      if (!hasNextSection) {
-        isReading.value = false
-        return
-      }
-      // next() 只翻一页；朗读完当前章节后必须明确切换章节。
-      // load / relocate 监听统一负责取消旧朗读并在新章节就绪后续读。
-      playbackState = 'starting'
-      await current.renderer.nextSection()
-      if (!isCurrentRun(run) || rendition.value !== current) return
-      // 未发生 load 表示没有成功切章，不能重新初始化并重复朗读本章。
-      isReading.value = false
-    } catch (error) {
-      failPlayback(error, run)
-    }
-  }
-
-  const stopAll = () => {
-    playbackRun++
-    playbackState = 'stopping'
-    pendingChapterDoc = null
-    if (chapterFrame !== undefined) cancelAnimationFrame(chapterFrame)
-    chapterFrame = undefined
-    segs = []
-    segIdx = 0
-    try {
-      const contents = (rendition.value as any)?.renderer?.getContents?.()
-      if (contents) for (const { doc } of contents) doc.defaultView?.getSelection()?.removeAllRanges()
-    } catch {
-      /* ignore */
-    }
-    stopEdgePlayback()
-    clearEdge()
-    stopSys()
-    if (rendition.value?.tts) rendition.value.tts = null
-    playbackState = 'idle'
-  }
-
-  watch(isReading, async (val: boolean) => {
-    if (val) {
-      const run = ++playbackRun
-      stopEdgePlayback()
-      clearEdge()
-      stopSys()
-      playbackState = 'starting'
-      if (!rendition.value) {
-        isReading.value = false
-        return
-      }
-      if (ttsConfig.value.engine === 'system' && !sysSupported.value) {
-        isReading.value = false
-        return
-      }
-      const current = rendition.value
+    if (ttsConfig.value.engine === 'edge') {
+      // 在朗读开关的点击事件里启用音频，合成完成后沿用同一个上下文。
       try {
-        current.tts = null
-        await current.initTTS('word', highlightTTSRange)
-        if (!isCurrentRun(run) || rendition.value !== current) return
-        const ssml = current.tts?.from?.(current.lastLocation?.range)
-        if (ssml) loadBlock(ssml, run)
-        else isReading.value = false
+        audioContext ??= new AudioContext()
+        if (audioContext.state !== 'running') void audioContext.resume().catch(() => {})
       } catch (error) {
-        failPlayback(error, run)
+        isReading.value = false
+        ElMessage.warning(`朗读失败：${error instanceof Error ? error.message : String(error)}`)
+        return
       }
-    } else {
-      stopAll()
     }
-  })
+    session = new AbortController()
+    void read(session)
+  }
 
-  watch(rendition, (current, _previous, onCleanup) => {
-    stopAll()
+  watch(isReading, (enabled) => {
+    if (enabled) start()
+    else stop()
+  }, { flush: 'sync' })
+
+  watch(rendition, (current, previous, onCleanup) => {
     isReading.value = false
+    if (previous) previous.tts = null
     if (!current) return
-
-    const onChapterLoad = ({ detail }: any) => {
+    const onLoad = ({ detail }: CustomEvent<{ doc: Document }>) => {
       if (!isReading.value) return
-      stopAll()
+      cancel()
+      segments = []
       pendingChapterDoc = detail.doc
-      playbackState = 'starting'
     }
-    const onChapterRelocate = () => {
-      if (!pendingChapterDoc || !isReading.value) return
-      if (chapterFrame !== undefined) cancelAnimationFrame(chapterFrame)
-      const run = playbackRun
-      // load 在新章节排版完成前触发；等最终定位完成，避免用旧章的 range 续读。
-      chapterFrame = requestAnimationFrame(async () => {
-        chapterFrame = undefined
-        if (!isCurrentRun(run) || rendition.value !== current) return
-        const doc = pendingChapterDoc
-        const range = current.lastLocation?.range
-        if (!doc || range?.startContainer.ownerDocument !== doc) return
-        pendingChapterDoc = null
-        try {
-          await current.initTTS('word', highlightTTSRange)
-          if (!isCurrentRun(run) || rendition.value !== current) return
-          const ssml = current.tts?.from?.(range)
-          if (ssml) loadBlock(ssml, run)
-          else void nextBlock(run)
-        } catch (error) {
-          failPlayback(error, run)
-        }
-      })
+    const onRelocate = () => {
+      if (!isReading.value || !pendingChapterDoc ||
+        current.lastLocation?.range?.startContainer.ownerDocument !== pendingChapterDoc) return
+      pendingChapterDoc = null
+      start()
     }
-
-    current.addEventListener('load', onChapterLoad)
-    current.addEventListener('relocate', onChapterRelocate)
+    current.addEventListener('load', onLoad)
+    current.addEventListener('relocate', onRelocate)
     onCleanup(() => {
-      current.removeEventListener('load', onChapterLoad)
-      current.removeEventListener('relocate', onChapterRelocate)
+      current.removeEventListener('load', onLoad)
+      current.removeEventListener('relocate', onRelocate)
     })
   }, { flush: 'sync', immediate: true })
 
-  watch(sysStatus, (status: string) => {
-    if (
-      (status === 'end' || status === 'error') &&
-      ttsConfig.value.engine === 'system' &&
-      playbackState === 'playing'
-    ) {
-      advanceSys(playbackRun)
-    }
+  watch(ttsConfig, (config) => {
+    if (!isSidebar.value) void saveConfig('ttsConfig', JSON.stringify(config))
+    if (isReading.value && !pendingChapterDoc) start()
+  }, { deep: true })
+
+  useEventListener(window, 'pagehide', () => {
+    isReading.value = false
   })
 
-  const restartCurrent = () => {
-    if (!segs.length) return
-    const run = ++playbackRun
-    playbackState = 'starting'
-    stopEdgePlayback()
-    clearEdge()
-    stopSys()
-    if (ttsConfig.value.engine === 'edge') {
-      playbackState = 'playing'
-      speakEdge(segIdx, run) // 用新 edgeVoice/speed 重新合成当前句
-    } else {
-      setMarks(segs[segIdx].marks)
-      currentLang.value = blockLang || 'zh-CN'
-      currentVoiceText.value = segs[segIdx].text
-      playbackState = 'playing'
-      speakSys() // 系统 TTS 用新 rate/voice 重读当前句
-    }
-  }
-
-  watch(
-    ttsConfig,
-    (config: Object) => {
-      if (!isSidebar.value) {
-        void saveConfig('ttsConfig', JSON.stringify(config))
-      }
-      // 包括侧边栏接收同步配置的情况。
-      if (isReading.value && segs.length) restartCurrent()
-    },
-    { deep: true },
-  )
-
-  onUnmounted(() => {
-    stopAll()
-    ctx?.close().catch(() => { })
-    window.speechSynthesis?.removeEventListener('voiceschanged', loadVoices)
-  })
-
-  return {
-    isReading,
-    ttsConfig,
-    engineList,
-    edgeVoiceOptions,
-    systemVoiceList,
-  }
-}
-
+  return { isReading, ttsConfig, engineList, edgeVoiceOptions, systemVoiceList }
+})

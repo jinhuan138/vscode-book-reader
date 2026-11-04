@@ -69,7 +69,9 @@ const defaultTheme = {
   opacity: 100, //透明度
   grayscale: false, //灰色模式
 }
-const theme = useLocalStorage('theme', defaultTheme)
+type Theme = typeof defaultTheme
+
+const theme = useLocalStorage<Theme>('theme', defaultTheme)
 
 const getCSS = ({
   fontFamily,
@@ -80,9 +82,7 @@ const getCSS = ({
   textAlign,
   lineHeight,
   grayscale,
-}: {
-  [key: string]: any
-}) => `
+}: Theme) => `
   @namespace epub "http://www.idpf.org/2007/ops";
   html {
     filter: ${grayscale ? 'grayscale(100%)' : 'none'};
@@ -138,7 +138,7 @@ const getCSS = ({
   }
 `
 
-const updatedTheme = (newTheme: { [key: string]: any }) => {
+const updatedTheme = (newTheme: Theme) => {
   if (!rendition.value) {
     return
   }
@@ -148,27 +148,28 @@ const updatedTheme = (newTheme: { [key: string]: any }) => {
     void saveConfig('style', JSON.stringify(newTheme))
   }
 }
-watch(theme, (val) => updatedTheme(val), {
+const restore = () => {
+  theme.value = defaultTheme
+}
+
+const updateThemeOpacity = (opacity: number) => {
+  theme.value.textColor = updateRgbaOpacity(theme.value.textColor, opacity, 3)
+}
+
+// 主题为共享状态，监听和就绪回调只需在模块加载时注册一次。
+watch(theme, updatedTheme, {
   immediate: true,
   deep: true,
 })
 
+watch(() => theme.value.opacity, updateThemeOpacity)
+
+onReady(() => {
+  const rawTheme = toRaw(theme.value)
+  rendition.value.renderer?.setStyles?.(getCSS(rawTheme))
+})
+
 export default function useTheme() {
-  const restore = () => {
-    theme.value = defaultTheme
-  }
-
-  const updateThemeOpacity = (opacity: number) => {
-    theme.value.textColor = updateRgbaOpacity(theme.value.textColor, opacity, 3)
-  }
-
-  watch(() => theme.value.opacity, updateThemeOpacity)
-
-  onReady(() => {
-    const rawTheme = toRaw(theme.value)
-    rendition.value.renderer?.setStyles?.(getCSS(rawTheme))
-  })
-
   return {
     theme,
     restore,

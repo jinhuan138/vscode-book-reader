@@ -12,18 +12,14 @@ type ConfigValues = {
 
 type VSCodeApi = {
   postMessage: (message: any) => void
-  getState(): any
-  setState(state: any): void
 }
+
+export type SpeechAudio = { audio: ArrayBuffer; words: { text: string; start: number }[] }
 
 type InvokeMethods = {
   translate: {
     params: { text: string; to: string }
     result: { content: string; from: string }
-  }
-  download: {
-    params: { data: number[] }
-    result: { cancelled: true } | { cancelled: false; uri: string }
   }
   saveConfig: {
     params: { key: keyof ConfigValues; value: ConfigValues[keyof ConfigValues] }
@@ -31,11 +27,11 @@ type InvokeMethods = {
   }
   ttsSpeak: {
     params: { text: string; voice: string; speed: number }
-    result: string
+    result: SpeechAudio
   }
 }
 
-type InvokeOptions = { signal?: AbortSignal; timeout?: number }
+type InvokeOptions = { signal?: AbortSignal }
 type PendingRequest = { resolve(value: unknown): void; reject(error: Error): void }
 type VSCode = VSCodeApi & {
   invoke<K extends keyof InvokeMethods>(
@@ -69,16 +65,10 @@ const createBridge = (api: VSCodeApi): VSCode => {
 
   return {
     postMessage: (message) => api.postMessage(message),
-    getState: () => api.getState(),
-    setState: (state) => api.setState(state),
-    invoke(method, params, { signal, timeout = 45000 } = {}) {
+    invoke(method, params, { signal } = {}) {
       return new Promise((resolve, reject) => {
         if (signal?.aborted) {
           reject(new DOMException('Request cancelled', 'AbortError'))
-          return
-        }
-        if (!Number.isFinite(timeout) || timeout <= 0) {
-          reject(new RangeError('Request timeout must be positive'))
           return
         }
 
@@ -89,8 +79,6 @@ const createBridge = (api: VSCodeApi): VSCode => {
           clearTimeout(timer)
           signal?.removeEventListener('abort', abort)
           if (error) {
-            // Discard late results and stop any remaining host-side work.
-            try { api.postMessage({ type: 'cancelInvoke', id }) } catch { /* webview is closing */ }
             reject(error)
           } else {
             resolve(value as InvokeMethods[typeof method]['result'])
@@ -102,10 +90,10 @@ const createBridge = (api: VSCodeApi): VSCode => {
           reject: (error) => settle(error),
         })
         signal?.addEventListener('abort', abort, { once: true })
-        timer = setTimeout(() => settle(new DOMException('Request timed out', 'TimeoutError')), timeout)
+        timer = setTimeout(() => settle(new DOMException('Request timed out', 'TimeoutError')), 45000)
 
         try {
-          api.postMessage({ type: 'invoke', id, method, params })
+          api.postMessage({ type: method, id, params })
         } catch (error) {
           settle(error instanceof Error ? error : new Error(String(error)))
         }

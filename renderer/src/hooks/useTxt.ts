@@ -1,5 +1,4 @@
 import JSZip from 'jszip'
-import { type UploadFile } from 'element-plus'
 
 /** 章节信息 */
 interface Chapter {
@@ -102,20 +101,6 @@ const decodeBuffer = (buffer: ArrayBuffer | Uint8Array): string => {
 
   // 都失败则返回 UTF-8 结果
   return utf8Text
-}
-
-/**
- * 从 URL 中提取文件名（不含路径和查询参数）
- */
-const fileNameFromUrl = (url: string): string => {
-  try {
-    const pathname = new URL(url).pathname
-    const decoded = decodeURIComponent(pathname)
-    return decoded.split('/').pop() || 'unknown.txt'
-  } catch {
-    // 非标准 URL，直接取最后一段
-    return url.split('/').pop()?.split('?')[0] || 'unknown.txt'
-  }
 }
 
 /**
@@ -378,38 +363,6 @@ ${chapter.content}
 
   // 生成 ArrayBuffer（浏览器端使用 arraybuffer 类型）
   return zip.generateAsync({ type: 'arraybuffer' })
-}
-
-/**
- * 将 TXT 转换为 EPUB 格式（浏览器端实现）
- *
- * @param input    - TXT 数据来源：
- *                   - `string`：远程或本地 URL，函数内部自动 fetch
- *                   - `UploadFile`：Element Plus 上传组件的文件对象
- * @param fileName - 文件名（用于提取作者和书名）；
- *                   当 input 为 URL 时可省略，将自动从 URL 路径中解析
- * @returns EPUB 文件的 ArrayBuffer
- */
-export async function convertTxtToEpub(input: string | UploadFile, fileName?: string): Promise<File> {
-  let txtBuffer: ArrayBuffer
-  let resolvedFileName: string
-
-  if (typeof input === 'string') {
-    // URL 模式：自动 fetch
-    const response = await fetch(input)
-    if (!response.ok) {
-      throw new Error(`获取 TXT 文件失败：${response.status} ${response.statusText}`)
-    }
-    txtBuffer = await response.arrayBuffer()
-    resolvedFileName = fileName ?? fileNameFromUrl(input)
-  } else {
-    // UploadFile 模式：从 raw 属性获取 File 对象
-    const file = input.raw!
-    txtBuffer = await file.arrayBuffer()
-    resolvedFileName = fileName ?? file.name
-  }
-
-  return convertTxtBufferToEpub(txtBuffer, resolvedFileName)
 }
 
 /** Convert an already-read TXT buffer to EPUB without reading the source again. */

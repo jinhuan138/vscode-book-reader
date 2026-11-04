@@ -3,7 +3,7 @@
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
   "publisher": "lindacong",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "icon": "renderer/public/logo.png",
   "license": "MIT",
   "repository": {
@@ -172,11 +172,16 @@
   },
   "dependencies": {
     "bing-translate-api": "^4.2.1",
-    "node-edge-tts": "^1.2.11"
+    "node-edge-tts": "^1.2.12"
   },
   "vsce": {
     "dependencies": false,
     "useYarn": false
   },
-  "packageManager": "pnpm@9.6.0"
+  "packageManager": "pnpm@9.6.0",
+  "pnpm": {
+    "patchedDependencies": {
+      "node-edge-tts@1.2.12": "patches/node-edge-tts@1.2.12.patch"
+    }
+  }
 }
