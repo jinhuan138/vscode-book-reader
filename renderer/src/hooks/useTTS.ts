@@ -13,7 +13,7 @@ type TTSConfig = {
   edgeVoice: string
   systemVoice: number
 }
-type Segment = { text: string; mark: string | null }
+type Segment = { text: string; mark: string | null; start?: number; end?: number }
 const MAX_EDGE_CHARS = 600
 
 function cleanText(text: string): string {
@@ -45,7 +45,12 @@ function parseSSML(ssml: string) {
     const characters = Array.from(sentence)
     for (let start = 0; start < characters.length; start += MAX_EDGE_CHARS) {
       const part = characters.slice(start, start + MAX_EDGE_CHARS).join('').trim()
-      if (part) segments.push({ text: part, mark })
+      if (part) segments.push({
+        text: part,
+        mark,
+        start: start / characters.length,
+        end: Math.min(start + MAX_EDGE_CHARS, characters.length) / characters.length,
+      })
     }
   }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION)
@@ -66,7 +71,7 @@ function parseSSML(ssml: string) {
   return { lang: root.getAttribute('xml:lang') || 'zh-CN', segments }
 }
 
-function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duration: number): number[] {
+function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duration: number) {
   const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '')
   const wordTimes = new Map<number, number>()
   let spoken = ''
@@ -77,6 +82,7 @@ function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duratio
     spoken += text
   }
   const sentences = batch.map(({ text }) => normalize(text))
+  const wordPositions = sentences.map((): { time: number; progress: number }[] => [])
   const anchors = [{ index: 0, time: 0 }]
   let offset = 0
   for (const [index, sentence] of sentences.entries()) {
@@ -84,6 +90,11 @@ function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duratio
     const start = spoken.indexOf(sentence, offset)
     if (start === -1) continue
     offset = start + sentence.length
+    for (const [position, time] of wordTimes) {
+      if (position < start) continue
+      if (position >= offset) break
+      wordPositions[index].push({ time, progress: (position - start) / sentence.length })
+    }
     const time = wordTimes.get(start)
     if (index > 0 && time !== undefined && time > anchors[anchors.length - 1].time && time < duration) {
       anchors.push({ index, time })
@@ -104,7 +115,48 @@ function getSentenceTimes(batch: Segment[], words: SpeechAudio['words'], duratio
       elapsedWeight += weights[index]
     }
   }
-  return times
+  return { times, wordPositions }
+}
+
+function getSpokenProgress(
+  elapsed: number, start: number, end: number, words: { time: number; progress: number }[],
+) {
+  let previous = { time: start, progress: 0 }
+  for (const word of words) {
+    if (word.time <= previous.time || word.time >= end) continue
+    if (word.time > elapsed) {
+      return previous.progress + (word.progress - previous.progress) * (elapsed - previous.time) / (word.time - previous.time)
+    }
+    previous = word
+  }
+  return previous.progress + (1 - previous.progress) * (elapsed - previous.time) / (end - previous.time)
+}
+
+function getRangePosition(range: Range) {
+  const root = range.commonAncestorContainer
+  const doc = range.startContainer.ownerDocument
+  if (!doc) return
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const parts: { node: Text; start: number; end: number }[] = []
+  let length = 0
+  for (let node = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode(); node; node = walker.nextNode()) {
+    if (!range.intersectsNode(node)) continue
+    const text = node as Text
+    const start = node === range.startContainer ? range.startOffset : 0
+    const end = node === range.endContainer ? range.endOffset : text.length
+    if (start >= end) continue
+    parts.push({ node: text, start, end })
+    length += end - start
+  }
+  if (!length) return
+  return (progress: number) => {
+    let offset = Math.max(0, Math.min(length - 1, Math.floor(progress * length)))
+    for (const part of parts) {
+      const size = part.end - part.start
+      if (offset < size) return { node: part.node, offset: part.start + offset }
+      offset -= size
+    }
+  }
 }
 
 const engineList = [
@@ -135,34 +187,17 @@ export default createGlobalState(() => {
   let segmentIndex = 0
   let blockLang = 'zh-CN'
   let pendingChapterDoc: Document | null = null
-  let highlightRanges: Range[] | null = null
+  let markedRange: Range | undefined
 
-  const highlight = (range: Range) => {
-    const current = rendition.value
-    if (range.startContainer.ownerDocument !== current?.renderer.getContents?.()[0]?.doc) return
-    if (highlightRanges) highlightRanges.push(range.cloneRange())
-    else current.renderer.scrollToAnchor(range, true)
-  }
-
-  const setMarks = (marks: string[]) => {
-    const current = rendition.value
-    if (!current?.tts) return
-    const ranges: Range[] = []
-    highlightRanges = ranges
+  const getMarkRange = (mark: string): Range | undefined => {
+    markedRange = undefined
     try {
-      for (const mark of marks) current.tts.setMark?.(mark)
+      rendition.value?.tts?.setMark(mark)
+      return markedRange
     } catch {
       // 无效标记不影响继续朗读。
-    } finally {
-      highlightRanges = null
+      return undefined
     }
-    if (!ranges.length) return
-    const range = ranges[0].cloneRange()
-    const last = ranges[ranges.length - 1]
-    try {
-      range.setEnd(last.endContainer, last.endOffset)
-    } catch { /* 跨文档时保留首段范围。 */ }
-    current.renderer.scrollToAnchor(range, true)
   }
 
   const cancel = () => {
@@ -197,14 +232,44 @@ export default createGlobalState(() => {
         else resolve()
       }
       const onAbort = () => finish()
+      let followPage: ((progress: number) => void) | undefined
       const show = (index: number) => {
-        if (signal.aborted || settled) return
-        if (index >= 0) segmentIndex = firstIndex + index
-        const active = index < 0 ? batch : [batch[index]]
-        try {
-          setMarks(active.flatMap(({ mark }) => mark === null ? [] : [mark]))
-        } catch (error) {
-          finish(error)
+        if (settled) return
+        segmentIndex = firstIndex + index
+        followPage = undefined
+        const segment = batch[index]
+        const range = segment.mark === null ? undefined : getMarkRange(segment.mark)
+        const current = rendition.value
+        const renderer = current?.renderer
+        if (!range || !renderer || range.startContainer.ownerDocument !== renderer.getContents()[0]?.doc) return
+        const locate = (target: Range) => {
+          Promise.resolve(renderer.scrollToAnchor(target, true)).then(() => {
+            if (target === range || settled || segmentIndex !== firstIndex + index || rendition.value !== current) return
+            // 翻页用读到的位置定位，高亮仍覆盖完整句子。
+            const selection = range.startContainer.ownerDocument?.defaultView?.getSelection()
+            if (!selection) return
+            selection.removeAllRanges()
+            selection.addRange(range)
+          }).catch(finish)
+        }
+        const positionAt = renderer.scrolled === false ? getRangePosition(range) : undefined
+        const tailFrom = (position: { node: Text; offset: number }) => {
+          const tail = range.cloneRange()
+          tail.setStart(position.node, position.offset)
+          return tail
+        }
+        const start = segment.start ?? 0
+        const end = segment.end ?? 1
+        const first = start > 0 ? positionAt?.(start) : undefined
+        locate(first ? tailFrom(first) : range)
+        if (!positionAt) return
+        followPage = progress => {
+          const visible: Range | undefined = current.lastLocation?.range
+          const position = positionAt(start + (end - start) * progress)
+          if (visible && position && visible.startContainer.ownerDocument === position.node.ownerDocument &&
+            visible.comparePoint(position.node, position.offset) > 0) {
+            locate(tailFrom(position))
+          }
         }
       }
       signal.addEventListener('abort', onAbort, { once: true })
@@ -213,26 +278,24 @@ export default createGlobalState(() => {
           const context = audioContext
           if (!context) throw new Error('Speech audio is unavailable')
           const buffer = await context.decodeAudioData(speech.audio)
-          if (settled || signal.aborted) return
+          if (settled) return
           if (context.state !== 'running') throw new Error('请点击朗读开关以启用音频播放。')
 
-          const times = getSentenceTimes(batch, speech.words, buffer.duration)
+          const { times, wordPositions } = getSentenceTimes(batch, speech.words, buffer.duration)
           const source = context.createBufferSource()
           source.buffer = buffer
-          source.connect(context.destination)
-          source.onended = () => finish()
           const startedAt = context.currentTime
-          let started = false
+          source.start(startedAt)
           let frame = 0
           cleanup = () => {
             cancelAnimationFrame(frame)
             source.onended = null
-            if (started) source.stop()
+            source.stop()
             source.disconnect()
           }
-          source.start(startedAt)
-          started = true
-          let highlighted = -2
+          source.onended = () => finish()
+          source.connect(context.destination)
+          let highlighted = -1
           const updateHighlight = () => {
             if (settled) return
             const elapsed = context.currentTime - startedAt
@@ -242,7 +305,9 @@ export default createGlobalState(() => {
               highlighted = index
               show(index)
             }
-            if (!settled && next !== -1) frame = requestAnimationFrame(updateHighlight)
+            const end = times[index + 1] ?? buffer.duration
+            followPage?.(getSpokenProgress(elapsed, times[index], end, wordPositions[index]))
+            if (!settled && elapsed < buffer.duration) frame = requestAnimationFrame(updateHighlight)
           }
           updateHighlight()
         }
@@ -253,10 +318,11 @@ export default createGlobalState(() => {
         utterance.lang = blockLang
         utterance.rate = ttsConfig.value.speed
         cleanup = () => {
-          utterance.onend = utterance.onerror = utterance.onstart = null
+          utterance.onend = utterance.onerror = utterance.onstart = utterance.onboundary = null
           window.speechSynthesis.cancel()
         }
         utterance.onstart = () => show(0)
+        utterance.onboundary = event => followPage?.(event.charIndex / utterance.text.length)
         utterance.onend = () => finish()
         utterance.onerror = (event) => finish(new Error(event.error))
         window.speechSynthesis.speak(utterance)
@@ -291,7 +357,7 @@ export default createGlobalState(() => {
     let prefetched: { end: number; text: string; speech: Promise<SpeechAudio | undefined> } | undefined
     try {
       if (!segments.length) {
-        await current.initTTS('sentence', highlight)
+        await current.initTTS('sentence', (range: Range) => { markedRange = range })
         if (!isCurrent(controller)) return
         const range = current.lastLocation?.range
         const ssml = range ? current.tts.from(range) : current.tts.start()
@@ -322,9 +388,8 @@ export default createGlobalState(() => {
         if (ttsConfig.value.engine === 'edge') {
           const batch = prefetched ?? prepareBatch(firstIndex)
           end = batch.end
-          speech = await prefetched?.speech
-          if (!isCurrent(controller)) return
-          speech ??= await synthesize(batch.text)
+          speech = prefetched ? await prefetched.speech : undefined
+          if (!speech && isCurrent(controller)) speech = await synthesize(batch.text)
           if (!isCurrent(controller)) return
           prefetched = undefined
           if (end < segments.length) {
