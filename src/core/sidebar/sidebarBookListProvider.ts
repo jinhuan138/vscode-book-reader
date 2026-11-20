@@ -16,30 +16,45 @@ export interface Book {
   imgUrl?: string
 }
 
+interface RootBookFolder {
+  kind: 'root'
+  uri?: vscode.Uri
+  title: string
+}
+
+interface BookFolder {
+  kind: 'folder'
+  uri: vscode.Uri
+  title: string
+}
+
+type SidebarEntry = Book | RootBookFolder | BookFolder
+
 export class TreeItem extends vscode.TreeItem {
   constructor(
-    public readonly book: Book,
+    public readonly entry: SidebarEntry,
     public readonly collapsibleState: vscode.TreeItemCollapsibleState,
   ) {
-    super(book.title, collapsibleState)
-    // 如果是文件夹项
-    if (book.id === '__folder__') {
-      this.command = {
-        command: 'book-reader.selectBookFolder',
-        title: 'Select Book Folder',
+    super(entry.title, collapsibleState)
+    if ('kind' in entry) {
+      if (entry.kind === 'root') {
+        this.command = {
+          command: 'book-reader.selectBookFolder',
+          title: 'Select Book Folder',
+        }
+        this.iconPath = new vscode.ThemeIcon('home')
+      } else {
+        this.iconPath = new vscode.ThemeIcon('folder')
+        this.tooltip = entry.uri.fsPath
       }
-      // 使用文件夹图标
-      this.iconPath = new vscode.ThemeIcon('home')
     } else {
-      // 如果是书籍项
       this.command = {
         command: 'book-reader.openBook',
-        title: book.title,
-        arguments: [book],
+        title: entry.title,
+        arguments: [entry],
       }
-      // 使用书籍图标
       this.iconPath = new vscode.ThemeIcon('book')
-      this.tooltip = book.excerpt
+      this.tooltip = entry.excerpt
       this.contextValue = 'bookItem'
     }
   }
@@ -67,8 +82,6 @@ export class SidebarBookListProvider implements vscode.TreeDataProvider<vscode.T
 
   private folder: vscode.Uri | undefined
 
-  private bookList: Book[] = []
-
   // 支持的电子书扩展名
   private readonly supportedExtensions = ['.epub', '.mobi', '.azw3', '.pdf', '.fk8', '.fb2', '.cbz', '.txt']
 
@@ -87,21 +100,23 @@ export class SidebarBookListProvider implements vscode.TreeDataProvider<vscode.T
     }
   }
 
-  getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
+  async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
     if (!element) {
-      const folderItem = new TreeItem(
+      const rootItem = new TreeItem(
         {
-          id: '__folder__',
+          kind: 'root',
+          uri: this.folder,
           title: this.folder ? this.folder.fsPath : 'Select Book Folder',
         },
         vscode.TreeItemCollapsibleState.None,
       )
-      return Promise.resolve([
-        folderItem,
-        ...this.bookList.map((book) => new TreeItem(book, vscode.TreeItemCollapsibleState.None)),
-      ])
+      if (!this.folder) return [rootItem]
+      return [rootItem, ...(await this.getDirectoryChildren(this.folder))]
     }
-    return Promise.resolve([])
+
+    const entry = (element as TreeItem).entry
+    if (!('kind' in entry) || entry.kind !== 'folder') return []
+    return this.getDirectoryChildren(entry.uri)
   }
 
   getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
@@ -130,47 +145,56 @@ export class SidebarBookListProvider implements vscode.TreeDataProvider<vscode.T
       })
   }
 
-  /**
-   * 获取文件夹下的书籍文件并更新列表
-   */
-  async getBookList() {
-    if (!this.folder) {
-      console.warn('No folder selected for books.')
-      return
-    }
+  /** 刷新树形书籍列表 */
+  getBookList() {
+    this._onDidChangeTreeData.fire()
+  }
 
+  private async getDirectoryChildren(folder: vscode.Uri): Promise<TreeItem[]> {
     try {
-      // 读取目录下的所有文件和子目录
-      const files = await vscode.workspace.fs.readDirectory(this.folder)
-      const newBookList: Book[] = []
+      const entries = await vscode.workspace.fs.readDirectory(folder)
+      const folders: BookFolder[] = []
+      const books: Book[] = []
 
-      for (const [name, type] of files) {
-        // 只处理文件，忽略文件夹
-        if (type !== vscode.FileType.File) {
+      for (const [name, type] of entries) {
+        if (type === vscode.FileType.Directory) {
+          folders.push({
+            kind: 'folder',
+            uri: vscode.Uri.joinPath(folder, name),
+            title: name,
+          })
           continue
         }
 
-        // 检查扩展名是否支持
+        if (type !== vscode.FileType.File) continue
+
         const ext = path.extname(name).toLowerCase()
         if (this.supportedExtensions.includes(ext)) {
-          const fileUri = vscode.Uri.joinPath(this.folder!, name)
+          const fileUri = vscode.Uri.joinPath(folder, name)
 
-          const book: Book = {
+          books.push({
             id: '',
             uri: fileUri,
             title: name,
             excerpt: '',
             imgUrl: '',
-          }
-          newBookList.push(book)
+          })
         }
       }
 
-      this.bookList = newBookList
-      this._onDidChangeTreeData.fire()
+      return [
+        ...folders.sort((a, b) => a.title.localeCompare(b.title)),
+        ...books.sort((a, b) => a.title.localeCompare(b.title)),
+      ].map((entry) =>
+        new TreeItem(
+          entry,
+          'kind' in entry ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None,
+        ),
+      )
     } catch (error: unknown) {
       console.error('读取书籍文件夹失败', error)
       vscode.window.showErrorMessage(`Failed to read book directory: ${error}`)
+      return []
     }
   }
 
@@ -198,7 +222,8 @@ export class SidebarBookListProvider implements vscode.TreeDataProvider<vscode.T
     const openBookInSidebarCmd = vscode.commands.registerCommand(
       'book-reader.openBookInSidebar',
       (treeItem: TreeItem) => {
-        const book = treeItem.book
+        const book = treeItem.entry
+        if ('kind' in book) return
         if (!book.uri) return
         const sliderWebview = Store.sliderWebview
         sliderWebview?.show(true)
