@@ -99,7 +99,7 @@ const style = computed(() => {
     width: '100%',
     height: '100vh',
     position: 'relative' as const,
-    display: showBook.value ? 'block' : 'none',
+    visibility: showBook.value ? 'visible' : 'hidden',
   }
 })
 const bookStyle = computed(() => ({
