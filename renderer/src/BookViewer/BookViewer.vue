@@ -1,6 +1,6 @@
 <template>
   <div style="height: 100vh;" v-if="url">
-    <div v-show="showBook" class="book-viewer" :style="bookStyle">
+    <div class="book-viewer" :style="bookStyle">
       <vue-reader :url="url" :getRendition="(val) => (rendition = val)"
         :initOption="{ lastLocation: info!.lastLocation }" />
       <!-- footer -->
@@ -71,6 +71,7 @@ useFootnote()
 const bookStyle = computed(() => {
   const style: CSSProperties = {
     height: '100%',
+    visibility: showBook.value ? 'visible' : 'hidden',
     filter: theme.value.grayscale ? 'grayscale(100%)' : 'none',
     fontSize: `${theme.value.fontSize}%`,
     // opacity: theme.opacity,
