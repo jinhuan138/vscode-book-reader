@@ -18,7 +18,10 @@ function speedToRate(speed: number): string {
 type SpeechAudio = { audio: ArrayBuffer; words: { text: string; start: number }[] }
 
 const RATE_LIMIT_MESSAGE = 'Edge 语音请求过于频繁（HTTP 429），请稍后重试。'
+const AUDIO_CACHE_TTL_MS = 30000
 let rateLimitedUntil = 0
+const pendingAudio = new Map<string, Promise<SpeechAudio>>()
+let cachedAudio: { key: string; speech: SpeechAudio; expiry: ReturnType<typeof setTimeout> } | undefined
 
 export async function synthesizeAudio(
     params: Record<string, unknown> | null | undefined,
@@ -28,8 +31,23 @@ export async function synthesizeAudio(
         typeof speed !== 'number' || !Number.isFinite(speed) || speed <= 0) {
         throw new Error('Invalid speech parameters')
     }
+    const key = JSON.stringify([text, voice, speed])
+    if (cachedAudio?.key === key) return cachedAudio.speech
+    const pending = pendingAudio.get(key)
+    if (pending) return pending
     if (Date.now() < rateLimitedUntil) throw new Error(RATE_LIMIT_MESSAGE)
 
+    const request = requestAudio(text, voice, speed).then(speech => {
+        if (cachedAudio) clearTimeout(cachedAudio.expiry)
+        const expiry = setTimeout(() => { cachedAudio = undefined }, AUDIO_CACHE_TTL_MS)
+        cachedAudio = { key, speech, expiry }
+        return speech
+    }).finally(() => pendingAudio.delete(key))
+    pendingAudio.set(key, request)
+    return request
+}
+
+async function requestAudio(text: string, voice: string, speed: number): Promise<SpeechAudio> {
     const tts = new EdgeTTS({
         voice,
         lang: voice.split('-').slice(0, 2).join('-'),
@@ -49,7 +67,7 @@ export async function synthesizeAudio(
     } catch (error) {
         const message = getErrorMessage(error)
         if (/Unexpected server response:\s*429\b/i.test(message)) {
-            rateLimitedUntil = Date.now() + 30000
+            rateLimitedUntil = Date.now() + 2000
             throw new Error(RATE_LIMIT_MESSAGE)
         }
         if (error instanceof Error && error.message === message) throw error
