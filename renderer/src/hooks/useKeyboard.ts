@@ -3,6 +3,7 @@ import { watch } from 'vue'
 type Direction = 'next' | 'prev'
 
 const boundDocuments = new WeakSet<Document>()
+const pagingRenditions = new WeakSet<object>()
 
 function keyListener(doc: Document, fn: (dire: Direction) => void) {
   if (boundDocuments.has(doc)) return
@@ -11,7 +12,7 @@ function keyListener(doc: Document, fn: (dire: Direction) => void) {
   doc.addEventListener(
     'keydown',
     (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
 
       if (e.code === 'KeyS' || e.code === 'KeyD') {
         e.preventDefault()
@@ -27,12 +28,15 @@ function keyListener(doc: Document, fn: (dire: Direction) => void) {
 
 const flipPage = async (direction: Direction) => {
   const currentRendition = rendition.value
-  if (!currentRendition) return
+  if (!currentRendition || pagingRenditions.has(currentRendition)) return
 
+  pagingRenditions.add(currentRendition)
   try {
     await currentRendition[direction]()
   } catch (error) {
     console.warn('Page navigation failed', error)
+  } finally {
+    pagingRenditions.delete(currentRendition)
   }
 }
 

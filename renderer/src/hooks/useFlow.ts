@@ -9,7 +9,7 @@ export default function useFlow() {
   const flow = useLocalStorage<Flow>('flow', 'paginated')
 
   const handleSetFlow = (e: KeyboardEvent) => {
-    if (e.key === 's') {
+    if (!e.defaultPrevented && e.key === 's') {
       flow.value = flow.value === 'paginated' ? 'scrolled' : 'paginated'
     }
   }
